@@ -9,13 +9,13 @@ import matplotlib.pyplot as plt
 class Image_loader():
     def __init__(self, img_dir:str, downscale_factor:float):
         # loading the Camera intrinsic parameters K
-        with open(img_dir + '\\K.txt') as f:
+        with open(img_dir + '/K.txt') as f:
             self.K = np.array(list((map(lambda x:list(map(lambda x:float(x), x.strip().split(' '))),f.read().split('\n')))))
             self.image_list = []
         # Loading the set of images
         for image in sorted(os.listdir(img_dir)):
             if image[-4:].lower() == '.jpg' or image[-5:].lower() == '.png':
-                self.image_list.append(img_dir + '\\' + image)
+                self.image_list.append(img_dir + '/' + image)
         
         self.path = os.getcwd()
         self.factor = downscale_factor
@@ -85,37 +85,46 @@ class Sfm():
         total_error = cv2.norm(image_points_calc, np.float32(image_points.T) if homogenity == 1 else np.float32(image_points), cv2.NORM_L2)
         return total_error / len(image_points_calc), obj_points
 
-    def optimal_reprojection_error(self, obj_points) -> np.array:
-        '''
-        calculates of the reprojection error during bundle adjustment
-        returns error 
-        '''
+    def optimal_reprojection_error(self, obj_points, K) -> np.array:
         transform_matrix = obj_points[0:12].reshape((3,4))
-        K = obj_points[12:21].reshape((3,3))
-        rest = int(len(obj_points[21:]) * 0.4)
-        p = obj_points[21:21 + rest].reshape((2, int(rest/2))).T
-        obj_points = obj_points[21 + rest:].reshape((int(len(obj_points[21 + rest:])/3), 3))
+        # K is no longer unpacked from obj_points, it's passed directly
+        rest = int(len(obj_points[12:]) * 0.4)
+        p = obj_points[12:12 + rest].reshape((2, int(rest/2))).T
+        obj_points = obj_points[12 + rest:].reshape((int(len(obj_points[12 + rest:])/3), 3))
+        
         rot_matrix = transform_matrix[:3, :3]
         tran_vector = transform_matrix[:3, 3]
         rot_vector, _ = cv2.Rodrigues(rot_matrix)
         image_points, _ = cv2.projectPoints(obj_points, rot_vector, tran_vector, K, None)
         image_points = image_points[:, 0, :]
-        error = [ (p[idx] - image_points[idx])**2 for idx in range(len(p))]
-        return np.array(error).ravel()/len(p)
+        error = (p - image_points) ** 2  # vectorized, no loop
+        return error.ravel() / len(p)
 
     def bundle_adjustment(self, _3d_point, opt, transform_matrix_new, K, r_error) -> tuple:
-        '''
-        Bundle adjustment for the image and object points
-        returns object points, image points, transformation matrix
-        '''
-        opt_variables = np.hstack((transform_matrix_new.ravel(), K.ravel()))
-        opt_variables = np.hstack((opt_variables, opt.ravel()))
+        # K is no longer packed into the optimization vector
+        opt_variables = np.hstack((transform_matrix_new.ravel(), opt.ravel()))
         opt_variables = np.hstack((opt_variables, _3d_point.ravel()))
 
-        values_corrected = least_squares(self.optimal_reprojection_error, opt_variables, gtol = r_error).x
-        K = values_corrected[12:21].reshape((3,3))
-        rest = int(len(values_corrected[21:]) * 0.4)
-        return values_corrected[21 + rest:].reshape((int(len(values_corrected[21 + rest:])/3), 3)), values_corrected[21:21 + rest].reshape((2, int(rest/2))).T, values_corrected[0:12].reshape((3,4))
+        n_points = len(_3d_point)
+        n_params = len(opt_variables)
+        sparsity = np.ones((n_points * 2, n_params))  # start simple, better than dense
+
+        values_corrected = least_squares(
+            lambda x: self.optimal_reprojection_error(x, K),
+            opt_variables,
+            gtol=r_error,
+            max_nfev=200, # was 200 then changes to 1000
+            jac_sparsity=sparsity,
+            method='trf'
+        ).x
+
+        # Offsets now start at 12 instead of 21 (no K in vector)
+        rest = int(len(values_corrected[12:]) * 0.4)
+        return (
+            values_corrected[12 + rest:].reshape((int(len(values_corrected[12 + rest:]) / 3), 3)),
+            values_corrected[12:12 + rest].reshape((2, int(rest / 2))).T,
+            values_corrected[0:12].reshape((3, 4))
+        )
 
     def to_ply(self, path, point_cloud, colors) -> None:
         '''
@@ -132,20 +141,36 @@ class Sfm():
         dist = np.sqrt(scaled_verts[:, 0] ** 2 + scaled_verts[:, 1] ** 2 + scaled_verts[:, 2] ** 2)
         indx = np.where(dist < np.mean(dist) + 300)
         verts = verts[indx]
-        ply_header = '''ply
-            format ascii 1.0
-            element vertex %(vert_num)d
-            property float x
-            property float y
-            property float z
-            property uchar blue
-            property uchar green
-            property uchar red
-            end_header
-            '''
-        with open(path + '\\res\\' + self.img_obj.image_list[0].split('\\')[-2] + '.ply', 'w') as f:
-            f.write(ply_header % dict(vert_num=len(verts)))
-            np.savetxt(f, verts, '%f %f %f %d %d %d')
+        output_path = path + '/res/' + self.img_obj.image_list[0].split('/')[-2] + '.ply'
+        with open(output_path, 'wb') as f:
+            ply_header_bin = (
+                f"ply\nformat binary_little_endian 1.0\n"
+                f"element vertex {len(verts)}\n"
+                f"property float x\nproperty float y\nproperty float z\n"
+                f"property uchar blue\nproperty uchar green\nproperty uchar red\n"
+                f"end_header\n"
+            )
+            f.write(ply_header_bin.encode())
+
+            # Prepare data
+            xyz = verts[:, :3].astype(np.float32)
+            rgb = verts[:, 3:].astype(np.uint8)
+
+            # Pack everything into one structured array and write in a single call
+            vertex_dtype = np.dtype([
+                ('x', np.float32), ('y', np.float32), ('z', np.float32),
+                ('blue', np.uint8), ('green', np.uint8), ('red', np.uint8)
+            ])
+            vertices = np.empty(len(verts), dtype=vertex_dtype)
+            vertices['x'] = xyz[:, 0]
+            vertices['y'] = xyz[:, 1]
+            vertices['z'] = xyz[:, 2]
+            vertices['blue']  = rgb[:, 0]
+            vertices['green'] = rgb[:, 1]
+            vertices['red']   = rgb[:, 2]
+
+            # Write entire point cloud in one single call
+            f.write(vertices.tobytes())
 
 
     def common_points(self, image_points_1, image_points_2, image_points_3) -> tuple:
@@ -155,11 +180,19 @@ class Sfm():
         '''
         cm_points_1 = []
         cm_points_2 = []
+        '''
         for i in range(image_points_1.shape[0]):
             a = np.where(image_points_2 == image_points_1[i, :])
             if a[0].size != 0:
                 cm_points_1.append(i)
                 cm_points_2.append(a[0][0])
+        '''
+        lookup = {tuple(np.round(pt, 4)): idx for idx, pt in enumerate(image_points_2)}
+        for i, pt in enumerate(image_points_1):
+            key = tuple(np.round(pt, 4))
+            if key in lookup:
+                cm_points_1.append(i)
+                cm_points_2.append(lookup[key])
 
         mask_array_1 = np.ma.array(image_points_2, mask=False)
         mask_array_1.mask[cm_points_2] = True
@@ -180,7 +213,8 @@ class Sfm():
         return keypoints(features) of image1 and image2
         '''
 
-        sift = cv2.xfeatures2d.SIFT_create()
+        #sift = cv2.xfeatures2d.SIFT_create()
+        sift = cv2.SIFT_create()
         key_points_0, desc_0 = sift.detectAndCompute(cv2.cvtColor(image_0, cv2.COLOR_BGR2GRAY), None)
         key_points_1, desc_1 = sift.detectAndCompute(cv2.cvtColor(image_1, cv2.COLOR_BGR2GRAY), None)
 
@@ -194,7 +228,11 @@ class Sfm():
         return np.float32([key_points_0[m.queryIdx].pt for m in feature]), np.float32([key_points_1[m.trainIdx].pt for m in feature])
 
     def __call__(self, enable_bundle_adjustment:boolean=False):
-        cv2.namedWindow('image', cv2.WINDOW_NORMAL)
+        #cv2.namedWindow('image', cv2.WINDOW_NORMAL)
+        #cv2.namedWindow('Reconstruction', cv2.WINDOW_NORMAL)
+        #cv2.namedWindow('Reconstruction', cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+        #cv2.resizeWindow('Reconstruction', 640, 480)
+        plot_errors = []
         pose_array = self.img_obj.K.ravel()
         transform_matrix_0 = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]])
         transform_matrix_1 = np.empty((3, 4))
@@ -232,7 +270,8 @@ class Sfm():
         total_images = len(self.img_obj.image_list) - 2 
         pose_array = np.hstack((np.hstack((pose_array, pose_0.ravel())), pose_1.ravel()))
 
-        threshold = 0.5
+        threshold = 0.5 
+
         for i in tqdm(range(total_images)):
             image_2 = self.img_obj.downscale_image(cv2.imread(self.img_obj.image_list[i + 2]))
             features_cur, features_2 = self.find_features(image_1, image_2)
@@ -261,10 +300,20 @@ class Sfm():
             pose_array = np.hstack((pose_array, pose_2.ravel()))
             # takes a long time to run
             if enable_bundle_adjustment:
+                '''
                 points_3d, cm_mask_1, transform_matrix_1 = self.bundle_adjustment(points_3d, cm_mask_1, transform_matrix_1, self.img_obj.K, threshold)
                 pose_2 = np.matmul(self.img_obj.K, transform_matrix_1)
                 error, points_3d = self.reprojection_error(points_3d, cm_mask_1, transform_matrix_1, self.img_obj.K, homogenity = 0)
                 print("Bundle Adjusted error: ",error)
+                total_points = np.vstack((total_points, points_3d))
+                points_left = np.array(cm_mask_1, dtype=np.int32)
+                color_vector = np.array([image_2[l[1], l[0]] for l in points_left])
+                total_colors = np.vstack((total_colors, color_vector))
+                '''
+                points_3d, cm_mask_1, transform_matrix_ba = self.bundle_adjustment(points_3d, cm_mask_1, transform_matrix_1, self.img_obj.K, threshold)
+                pose_2 = np.matmul(self.img_obj.K, transform_matrix_1)  # original transform preserved
+                error, points_3d = self.reprojection_error(points_3d, cm_mask_1, transform_matrix_ba, self.img_obj.K, homogenity = 0)
+                print("Bundle Adjusted error: ", error)
                 total_points = np.vstack((total_points, points_3d))
                 points_left = np.array(cm_mask_1, dtype=np.int32)
                 color_vector = np.array([image_2[l[1], l[0]] for l in points_left])
@@ -274,31 +323,45 @@ class Sfm():
                 points_left = np.array(cm_mask_1, dtype=np.int32)
                 color_vector = np.array([image_2[l[1], l[0]] for l in points_left.T])
                 total_colors = np.vstack((total_colors, color_vector)) 
-   
 
 
             transform_matrix_0 = np.copy(transform_matrix_1)
             pose_0 = np.copy(pose_1)
-            plt.scatter(i, error)
-            plt.pause(0.05)
+            #plt.scatter(i, error)
+            #plt.draw()
+            #plt.gcf().canvas.flush_events()
+            #plt.pause(0.05)
+            plot_errors.append((i, error))
 
-            image_0 = np.copy(image_1)
-            image_1 = np.copy(image_2)
-            feature_0 = np.copy(features_cur)
-            feature_1 = np.copy(features_2)
+            image_0 = image_1
+            image_1 = image_2
+            feature_0 = features_cur
+            feature_1 = features_2
             pose_1 = np.copy(pose_2)
-            cv2.imshow(self.img_obj.image_list[0].split('\\')[-2], image_2)
-            if cv2.waitKey(1) & 0xff == ord('q'):
-                break
-        cv2.destroyAllWindows()
+
+            #cv2.imshow('Reconstruction', image_2)
+            #key = cv2.waitKey(30) & 0xFF
+            #if key == ord('q'):
+            #    break
+        #cv2.destroyAllWindows()
+
+        # Save reprojection error plot
+        xs = [p[0] for p in plot_errors]
+        ys = [p[1] for p in plot_errors]
+        plt.figure()
+        plt.scatter(xs, ys)
+        plt.xlabel('Frame')
+        plt.ylabel('Reprojection Error')
+        plt.title('Error per Frame')
+        plt.savefig(self.img_obj.path + '/res/reprojection_errors_GustavAdolf.png')
+        plt.close()
 
         print("Printing to .ply file")
         print(total_points.shape, total_colors.shape)
         self.to_ply(self.img_obj.path, total_points, total_colors)
         print("Completed Exiting ...")
-        np.savetxt(self.img_obj.path + '\\res\\' + self.img_obj.image_list[0].split('\\')[-2]+'_pose_array.csv', pose_array, delimiter = '\n')
+        np.savetxt(self.img_obj.path + '/res/' + self.img_obj.image_list[0].split('/')[-2]+'_pose_array.csv', pose_array, delimiter = '\n')
 
 if __name__ == '__main__':
-    sfm = Sfm("Datasets\\Herz-Jesus-P8")
-    sfm()
-
+    sfm = Sfm("./Datasets/GustavAdolf")
+    sfm() #sfm(True) to run BA 
